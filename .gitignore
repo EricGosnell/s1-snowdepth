@@ -5,6 +5,7 @@ __pycache__/
 *.pyc
 *.egg-info/
 tests/data/
+tests/coverage*
 *.log
 .pypirc
 build/

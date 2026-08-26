@@ -12,7 +12,7 @@ from hyp3_sdk import HyP3, Batch
 from s1_snowdepth.config import Config
 
 
-def search_s1_scenes(start_date: datetime, end_date: datetime, orbit: str, cfg: Config) -> list:
+def search_s1_scenes(start_date: datetime, end_date: datetime, orbit: str, cfg: Config, bbox: tuple = None) -> list:
     """
     Query ASF for Sentinel-1 scenes matching a given date and orbit.
     The bounding box is defined as ASF_SEARCH_BBOX in the .env
@@ -24,13 +24,18 @@ def search_s1_scenes(start_date: datetime, end_date: datetime, orbit: str, cfg: 
 
     :return: A list of scenes matching the search criteria.
     """
+    intersects = cfg.asf_search_bbox
+    if bbox is not None:
+        minlon, minlat, maxlon, maxlat = bbox
+        intersects = f"POLYGON(({minlon} {minlat}, {maxlon} {minlat}, {maxlon} {maxlat}, {minlon} {maxlat}, {minlon} {minlat}))"
+
     scenes = asf.search(
         platform=asf.PLATFORM.SENTINEL1,
         processingLevel=asf.PRODUCT_TYPE.GRD_HD,
         start=start_date,
         end=end_date,
         relativeOrbit=int(orbit),
-        intersectsWith=cfg.asf_search_bbox,
+        intersectsWith=intersects,
     )
 
     return list(scenes)
@@ -105,6 +110,7 @@ def submit_rtc_jobs(scenes: list, work_dir: Path, cfg: Config, job_name: str = N
     work_dir.mkdir(parents=True, exist_ok=True)
     if job_name is None:
         job_name = f"s1snow-{work_dir.name}"
+    # job_name += "_demtest"
 
     hyp3 = HyP3(username=cfg.asf_username, password=cfg.asf_password)
 
@@ -128,7 +134,7 @@ def submit_rtc_jobs(scenes: list, work_dir: Path, cfg: Config, job_name: str = N
             scale="power",
             resolution=30,
             include_inc_map=True,
-            dem_matching=False,
+            dem_matching=True,
             speckle_filter=False,
         )
 
@@ -137,7 +143,7 @@ def submit_rtc_jobs(scenes: list, work_dir: Path, cfg: Config, job_name: str = N
         if len(submitted) > 0:
             print(f"Submitted {len(submitted)} new RTC job(s)")
         if len(pending) > 0:
-            print(f"Waiting on {len(pending)} previously-submitted RTC job(s) still running")
+            print(f"Waiting on {len(pending)} previously-submitted RTC job(s) still running...")
         hyp3.watch(to_watch)
 
     all_jobs = hyp3.find_jobs(name=job_name)
@@ -398,7 +404,7 @@ def create_s1_mosaic(
     start = date_dt - timedelta(days=search_window_days)
     end = date_dt + timedelta(days=search_window_days)
 
-    scenes = search_s1_scenes(start, end, orbit, cfg)
+    scenes = search_s1_scenes(start, end, orbit, cfg, bbox=bbox)
     if not scenes:
         raise RuntimeError(
             f"No Sentinel-1 scenes found around {date} for orbit {orbit} within the configured bbox"

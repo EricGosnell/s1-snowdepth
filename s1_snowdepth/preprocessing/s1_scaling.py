@@ -8,8 +8,10 @@ import xarray as xr
 from s1_snowdepth.config import Config
 from s1_snowdepth.download.sentinel1 import search_s1_scenes, submit_rtc_jobs, build_s1_mosaic
 
+# TODO: print time for job to run
 
-def _baseline_dates(year: int, orbit: str, cfg: Config) -> list:
+
+def _baseline_dates(year: int, orbit: str, cfg: Config, bbox: tuple = None) -> list:
     """
     Find all S1 scenes for the given orbit between Aug 1 and Dec 31 of the snow year
     (Dunmire et al., 2024 §2.1: 25th percentile is computed over this no-snow window).
@@ -21,7 +23,7 @@ def _baseline_dates(year: int, orbit: str, cfg: Config) -> list:
     """
     start = datetime(year, 8, 1)
     end = datetime(year, 12, 31, 23, 59, 59)
-    return search_s1_scenes(start, end, orbit, cfg)
+    return search_s1_scenes(start, end, orbit, cfg, bbox=bbox)
 
 
 def _cleanup_date_cache(work_dir: Path, date: str) -> None:
@@ -98,7 +100,7 @@ def create_s1_scaling(
         print(f"S1 scaling file already exists: {out_path}")
         return out_path
 
-    all_scenes = _baseline_dates(year, orbit, cfg)
+    all_scenes = _baseline_dates(year, orbit, cfg, bbox)
     if not all_scenes:
         raise RuntimeError(
             f"No Sentinel-1 scenes found between {year}-08-01 and {year}-12-31 "

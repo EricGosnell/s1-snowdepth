@@ -16,7 +16,7 @@ def load_ims(ims_path: Path, cfg: Config) -> xr.DataArray:
     :return:
     """
     ds = xr.open_dataset(ims_path)
-    ims = (ds["IMS_Surface_Values"] == 4).astype(float)
+    ims = ds["IMS_Surface_Values"]
 
     # Drop time dimension
     if "time" in ims.dims:
@@ -34,6 +34,11 @@ def load_ims(ims_path: Path, cfg: Config) -> xr.DataArray:
         maxy=cfg.gee_search_bbox[3],
         crs="EPSG:4326" # Reproject bounding box
     )
+
+    # Load after clipping to reduce memory
+    ims = (ims == 4).astype("float32").load()
+    ims.rio.write_crs(ims_crs, inplace=True)
+    ds.close()
 
     return ims
 
@@ -140,20 +145,35 @@ def compute_cumulative_scf(date: str, ims_dir: Path, modis_dir: Path, cfg: Confi
     # Snow year starts August 1
     snow_year_start = datetime(year if month >= 8 else year -1, 8, 1)
 
+    drop = ["time", "spatial_ref", "band"]
+
     cumulative = None
     current = snow_year_start
+    probe = date_dt - timedelta(days=1)
+    while probe >= snow_year_start:
+        prev_path = cfg.snow_cover_dir / f"snowcover_{probe.strftime('%Y%m%d')}_.nc"
+        if prev_path.exists():
+            with xr.open_dataset(prev_path) as prev:
+                cumulative = prev["sc_percum"].load().rename({"lon": "x", "lat": "y"})
+            current = probe + timedelta(days=1)
+            break
+        probe -= timedelta(days=1)
+
     while current < date_dt:
         d = current.strftime("%Y%m%d")
         print(f"Computing scf for {d}...")
         scf = compute_scf(d, ims_dir, modis_dir, cfg)
         cumulative = scf if cumulative is None else cumulative + scf
+        xr.Dataset({
+            "sc_per": scf.drop_vars(drop, errors="ignore").rename({"x": "lon", "y": "lat"}),
+            "sc_percum": cumulative.drop_vars(drop, errors="ignore").rename({"x": "lon", "y": "lat"})
+        }).to_netcdf(cfg.snow_cover_dir / f"snowcover_{d}_.nc")
         current += timedelta(days=1)
 
     print(f"Computing scf for {date}...")
     scf_today = compute_scf(date, ims_dir, modis_dir, cfg)
     cumulative = scf_today if cumulative is None else cumulative + scf_today
 
-    drop = ["time", "spatial_ref", "band"]
     return xr.Dataset({
         "sc_per": scf_today.drop_vars(drop, errors="ignore").rename({"x": "lon", "y": "lat"}),
         "sc_percum": cumulative.drop_vars(drop, errors="ignore").rename({"x": "lon", "y": "lat"})

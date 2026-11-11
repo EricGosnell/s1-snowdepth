@@ -1,6 +1,7 @@
 from pathlib import Path
 import xarray as xr
 import rioxarray
+import requests
 from datetime import datetime, timedelta
 from rasterio.enums import Resampling
 
@@ -107,8 +108,19 @@ def compute_scf(date: str, ims_dir: Path, modis_dir: Path, cfg: Config) -> xr.Da
     :param cfg:
     :return:
     """
+    cache_path = ims_dir.parent / "scf_daily" / f"scf_{date}.nc"
+    if cache_path.exists():
+        with xr.open_dataarray(cache_path) as cached:
+            return cached.load()
+
     # Load IMS
-    ims_path = download_ims(date, ims_dir, cfg)
+    try:
+        ims_path = download_ims(date, ims_dir, cfg)
+    except requests.exceptions.HTTPError as e:
+        if e.response is not None and e.response.status_code == 404:
+            print(f"No IMS data available for {date}, skipping...")
+            return None
+        raise
     ims = load_ims(ims_path, cfg)
 
     # Load and gap-fill MODIS
@@ -120,6 +132,9 @@ def compute_scf(date: str, ims_dir: Path, modis_dir: Path, cfg: Config) -> xr.Da
 
     # Average IMS and gap-filled MODIS
     scf = (ims_resampled + modis_filled) / 2
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    scf.rename("scf").to_netcdf(cache_path)
 
     return scf
 
@@ -146,11 +161,14 @@ def compute_cumulative_scf(date: str, ims_dir: Path, modis_dir: Path, cfg: Confi
         d = current.strftime("%Y%m%d")
         print(f"Computing scf for {d}...")
         scf = compute_scf(d, ims_dir, modis_dir, cfg)
-        cumulative = scf if cumulative is None else cumulative + scf
+        if scf is not None:
+            cumulative = scf if cumulative is None else cumulative + scf
         current += timedelta(days=1)
 
     print(f"Computing scf for {date}...")
     scf_today = compute_scf(date, ims_dir, modis_dir, cfg)
+    if scf_today is None:
+        raise ValueError(f"No IMS data available for {date}; cannot build snow cover.")
     cumulative = scf_today if cumulative is None else cumulative + scf_today
 
     drop = ["time", "spatial_ref", "band"]

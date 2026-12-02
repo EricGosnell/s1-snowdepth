@@ -25,7 +25,7 @@ def load_ims(ims_path: Path, cfg: Config) -> xr.DataArray:
         ims = ims.squeeze("time")
 
     # Project to polar stereographic CRS
-    ims_crs = "+proj=stere +lat_0=90 +lat_ts=60 +lon_0=-80 +k=1 +x_0=0 +y_0=0 +a=6378137 +b=6356257 +units=m"
+    ims_crs = "+proj=stere +lat_0=90 +lat_ts=60 +lon_0=-80 +k=1 +x_0=0 +y_0=0 a=6378273 +b=6356889.449 +units=m"
     ims.rio.write_crs(ims_crs, inplace=True)
 
     # Clip to MODIS domain

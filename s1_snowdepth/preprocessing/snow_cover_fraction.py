@@ -18,7 +18,7 @@ def load_ims(ims_path: Path, cfg: Config) -> xr.DataArray:
     :return:
     """
     ds = xr.open_dataset(ims_path)
-    ims = (ds["IMS_Surface_Values"] == 4).astype(float)
+    ims = ds["IMS_Surface_Values"].astype(float)
 
     # Drop time dimension
     if "time" in ims.dims:
@@ -114,25 +114,30 @@ def compute_scf(date: str, ims_dir: Path, modis_dir: Path, cfg: Config) -> xr.Da
         with xr.open_dataarray(cache_path) as cached:
             return cached.load()
 
-    # Load IMS
+    # Gap-filled MODIS
+    modis_filled = gap_fill_modis(date, modis_dir, cfg)
+    modis_filled.rio.write_crs("EPSG:4326", inplace=True)
+
     try:
         ims_path = download_ims(date, ims_dir, cfg)
+        ims = load_ims(ims_path, cfg)
+        ims_avg = ims.rio.reproject_match(modis_filled, resampling=Resampling.average)
+        ims_bin = xr.where((ims_avg == 3) | (ims_avg == 4), 1.0, 0.0)  # NaN -> 0
     except requests.exceptions.HTTPError as e:
-        if e.response is not None and e.response.status_code == 404:
-            print(f"No IMS data available for {date}, skipping...")
-            return None
-        raise
-    ims = load_ims(ims_path, cfg)
+        if e.response is None or e.response.status_code != 404:
+            raise
+        print(f"No IMS data available for {date}, treating IMS as no-snow...")
+        ims_bin = xr.zeros_like(modis_filled)
 
-    # Load and gap-fill MODIS
-    modis_filled = gap_fill_modis(date, modis_dir, cfg)
+    # Combine
+    scf = (modis_filled.fillna(0) + ims_bin) / 2
 
-    # Resample IMS to MODIS
-    modis_filled.rio.write_crs("EPSG:4326", inplace=True)
-    ims_resampled = ims.rio.reproject_match(modis_filled, resampling=Resampling.average)
-
-    # Average IMS and gap-filled MODIS
-    scf = (ims_resampled + modis_filled) / 2
+    # 3x3 centered box mean (x then y), edge NaNs -> 0
+    scf = (
+        scf.rolling(x=3, center=True).mean()
+           .rolling(y=3, center=True).mean()
+           .fillna(0)
+    )
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     scf.rename("scf").to_netcdf(cache_path)

@@ -1,12 +1,14 @@
 from pathlib import Path
 import xarray as xr
 import rioxarray
+import requests
 from datetime import datetime, timedelta
 from rasterio.enums import Resampling
 
 from s1_snowdepth.config import Config
 from s1_snowdepth.download.ims import download_ims
 from s1_snowdepth.download.modis import download_modis
+
 
 def load_ims(ims_path: Path, cfg: Config) -> xr.DataArray:
     """
@@ -16,14 +18,14 @@ def load_ims(ims_path: Path, cfg: Config) -> xr.DataArray:
     :return:
     """
     ds = xr.open_dataset(ims_path)
-    ims = ds["IMS_Surface_Values"]
+    ims = ds["IMS_Surface_Values"].astype(float)
 
     # Drop time dimension
     if "time" in ims.dims:
         ims = ims.squeeze("time")
 
     # Project to polar stereographic CRS
-    ims_crs = "+proj=stere +lat_0=90 +lat_ts=60 +lon_0=-80 +k=1 +x_0=0 +y_0=0 +a=6378137 +b=6356257 +units=m"
+    ims_crs = "+proj=stere +lat_0=90 +lat_ts=60 +lon_0=-80 +k=1 +x_0=0 +y_0=0 +a=6378273 +b=6356889.449 +units=m"
     ims.rio.write_crs(ims_crs, inplace=True)
 
     # Clip to MODIS domain
@@ -34,11 +36,6 @@ def load_ims(ims_path: Path, cfg: Config) -> xr.DataArray:
         maxy=cfg.gee_search_bbox[3],
         crs="EPSG:4326" # Reproject bounding box
     )
-
-    # Load after clipping to reduce memory
-    ims = (ims == 4).astype("float32").load()
-    ims.rio.write_crs(ims_crs, inplace=True)
-    ds.close()
 
     return ims
 
@@ -58,10 +55,10 @@ def load_modis(modis_path: Path, cfg: Config) -> xr.DataArray:
     return rioxarray.open_rasterio(modis_path).squeeze()
 
 
-def gap_fill_modis(date: str, modis_dir: Path, cfg: Config, lookback_days: int = 5) -> xr.DataArray:
+def gap_fill_modis(date: str, modis_dir: Path, cfg: Config, lookback_days: int = 6) -> xr.DataArray:
     """
-    Gap-fill MODIS cloud pixels using inverse-distance weighted average of previous 5 days.
-    Weighted with [5,4,3,2,1] -- the most recent day is weighted highest.
+    Gap-fill MODIS cloud pixels using inverse-distance weighted average of previous 6 days.
+    Weighted with [6,5,4,3,2,1] -- the most recent day is weighted highest.
     For more details see Dunmire et al. 2024.
 
     :param date: Date to calculate SCF for (YYYYMMDD format)
@@ -112,21 +109,57 @@ def compute_scf(date: str, ims_dir: Path, modis_dir: Path, cfg: Config) -> xr.Da
     :param cfg:
     :return:
     """
-    # Load IMS
-    ims_path = download_ims(date, ims_dir, cfg)
-    ims = load_ims(ims_path, cfg)
+    cache_path = ims_dir.parent / "scf_daily" / f"scf_{date}.nc"
+    if cache_path.exists():
+        with xr.open_dataarray(cache_path) as cached:
+            return cached.load()
 
-    # Load and gap-fill MODIS
+    # Gap-filled MODIS
     modis_filled = gap_fill_modis(date, modis_dir, cfg)
-
-    # Resample IMS to MODIS
     modis_filled.rio.write_crs("EPSG:4326", inplace=True)
-    ims_resampled = ims.rio.reproject_match(modis_filled, resampling=Resampling.average)
 
-    # Average IMS and gap-filled MODIS
-    scf = (ims_resampled + modis_filled) / 2
+    try:
+        ims_path = download_ims(date, ims_dir, cfg)
+        ims = load_ims(ims_path, cfg)
+        ims_avg = ims.rio.reproject_match(modis_filled, resampling=Resampling.average)
+        ims_bin = xr.where((ims_avg == 3) | (ims_avg == 4), 1.0, 0.0)  # NaN -> 0
+    except requests.exceptions.HTTPError as e:
+        if e.response is None or e.response.status_code != 404:
+            raise
+        print(f"No IMS data available for {date}, treating IMS as no-snow...")
+        ims_bin = xr.zeros_like(modis_filled)
+
+    # Combine
+    scf = (modis_filled.fillna(0) + ims_bin) / 2
+
+    # 3x3 centered box mean (x then y), edge NaNs -> 0
+    scf = (
+        scf.rolling(x=3, center=True).mean()
+           .rolling(y=3, center=True).mean()
+           .fillna(0)
+    )
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    scf.rename("scf").to_netcdf(cache_path)
 
     return scf
+
+
+def accumulate_scf(cumulative: xr.DataArray | None, scf: xr.DataArray) -> xr.DataArray:
+    """
+    Add a day's SCF to the running cumulative SCF, resetting the cumulative
+    value to 0 wherever that day's SCF drops below 0.25.
+
+    :param cumulative: Cumulative SCF through the previous day (None on the first day of the snow year)
+    :param scf: The day's SCF
+    :return: Updated cumulative SCF
+    """
+    if cumulative is None:
+        return scf
+
+    cumulative = cumulative + scf
+    # NaN < threshold is False, so NaN pixels pass through unchanged
+    return xr.where(scf < 0.25, 0.0, cumulative)
 
 
 def compute_cumulative_scf(date: str, ims_dir: Path, modis_dir: Path, cfg: Config) -> xr.Dataset:
@@ -139,42 +172,24 @@ def compute_cumulative_scf(date: str, ims_dir: Path, modis_dir: Path, cfg: Confi
     :return:
     """
     date_dt = datetime.strptime(date, "%Y%m%d")
-    month = date_dt.month
-    year = date_dt.year
 
-    # Snow year starts August 1
-    snow_year_start = datetime(year if month >= 8 else year -1, 8, 1)
-
-    drop = ["time", "spatial_ref", "band"]
+    # August 6 to match original files from Dunmire
+    snow_year_start = datetime(date_dt.year if date_dt.month >= 8 else date_dt.year - 1, 8, 6)
 
     cumulative = None
     current = snow_year_start
-    probe = date_dt - timedelta(days=1)
-    while probe >= snow_year_start:
-        prev_path = cfg.snow_cover_dir / f"snowcover_{probe.strftime('%Y%m%d')}_.nc"
-        if prev_path.exists():
-            with xr.open_dataset(prev_path) as prev:
-                cumulative = prev["sc_percum"].load().rename({"lon": "x", "lat": "y"})
-            current = probe + timedelta(days=1)
-            break
-        probe -= timedelta(days=1)
-
     while current < date_dt:
         d = current.strftime("%Y%m%d")
         print(f"Computing scf for {d}...")
-        scf = compute_scf(d, ims_dir, modis_dir, cfg)
-        cumulative = scf if cumulative is None else cumulative + scf
-        xr.Dataset({
-            "sc_per": scf.drop_vars(drop, errors="ignore").rename({"x": "lon", "y": "lat"}),
-            "sc_percum": cumulative.drop_vars(drop, errors="ignore").rename({"x": "lon", "y": "lat"})
-        }).to_netcdf(cfg.snow_cover_dir / f"snowcover_{d}_.nc")
+        cumulative = accumulate_scf(cumulative, compute_scf(d, ims_dir, modis_dir, cfg))
         current += timedelta(days=1)
 
     print(f"Computing scf for {date}...")
     scf_today = compute_scf(date, ims_dir, modis_dir, cfg)
-    cumulative = scf_today if cumulative is None else cumulative + scf_today
+    cumulative = accumulate_scf(cumulative, scf_today)
 
+    drop = ["time", "spatial_ref", "band"]
     return xr.Dataset({
         "sc_per": scf_today.drop_vars(drop, errors="ignore").rename({"x": "lon", "y": "lat"}),
-        "sc_percum": cumulative.drop_vars(drop, errors="ignore").rename({"x": "lon", "y": "lat"})
+        "sc_percum": cumulative.drop_vars(drop, errors="ignore").rename({"x": "lon", "y": "lat"}),
     })

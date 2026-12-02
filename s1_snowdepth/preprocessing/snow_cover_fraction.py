@@ -9,6 +9,7 @@ from s1_snowdepth.config import Config
 from s1_snowdepth.download.ims import download_ims
 from s1_snowdepth.download.modis import download_modis
 
+
 def load_ims(ims_path: Path, cfg: Config) -> xr.DataArray:
     """
     TODO: docs
@@ -139,6 +140,23 @@ def compute_scf(date: str, ims_dir: Path, modis_dir: Path, cfg: Config) -> xr.Da
     return scf
 
 
+def accumulate_scf(cumulative: xr.DataArray | None, scf: xr.DataArray) -> xr.DataArray:
+    """
+    Add a day's SCF to the running cumulative SCF, resetting the cumulative
+    value to 0 wherever that day's SCF drops below 0.25.
+
+    :param cumulative: Cumulative SCF through the previous day (None on the first day of the snow year)
+    :param scf: The day's SCF
+    :return: Updated cumulative SCF
+    """
+    if cumulative is None:
+        return scf
+
+    cumulative = cumulative + scf
+    # NaN < threshold is False, so NaN pixels pass through unchanged
+    return xr.where(scf < 0.25, 0.0, cumulative)
+
+
 def compute_cumulative_scf(date: str, ims_dir: Path, modis_dir: Path, cfg: Config) -> xr.Dataset:
     """
     TODO: docs
@@ -162,14 +180,14 @@ def compute_cumulative_scf(date: str, ims_dir: Path, modis_dir: Path, cfg: Confi
         print(f"Computing scf for {d}...")
         scf = compute_scf(d, ims_dir, modis_dir, cfg)
         if scf is not None:
-            cumulative = scf if cumulative is None else cumulative + scf
+            cumulative = accumulate_scf(cumulative, scf)
         current += timedelta(days=1)
 
     print(f"Computing scf for {date}...")
     scf_today = compute_scf(date, ims_dir, modis_dir, cfg)
     if scf_today is None:
         raise ValueError(f"No IMS data available for {date}; cannot build snow cover.")
-    cumulative = scf_today if cumulative is None else cumulative + scf_today
+    cumulative = accumulate_scf(cumulative, scf_today)
 
     drop = ["time", "spatial_ref", "band"]
     return xr.Dataset({
